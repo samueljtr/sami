@@ -35,6 +35,15 @@ export interface Transaction {
   friendName?: string;
 }
 
+export interface DebtMovement {
+  id: string;
+  type: 'owe_me' | 'i_owe'; // owe_me: me debe (+), i_owe: le debo (-)
+  amount: number;
+  concept: string;
+  date: string; // YYYY-MM-DD
+  createdAt: string;
+}
+
 export interface DebtAccount {
   id: string;
   type: 'owe_me' | 'i_owe' | 'settled'; // owe_me: "Te debe", i_owe: "Le debes", settled: "Al día"
@@ -50,6 +59,9 @@ export interface DebtAccount {
   groupMembers?: number;
   totalGroupExpense?: number;
   phone?: string;
+  movements?: DebtMovement[];
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface SharedFriendExpense {

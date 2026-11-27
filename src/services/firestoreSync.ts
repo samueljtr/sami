@@ -22,14 +22,20 @@ export function isCloudAuthReady(targetUid?: string | null): boolean {
 /**
  * Removes undefined properties recursively so Firestore never rejects a write.
  */
-function stripUndefined<T extends Record<string, any>>(obj: T): Record<string, any> {
-  const cleaned: Record<string, any> = {};
-  Object.entries(obj).forEach(([key, value]) => {
-    if (value !== undefined) {
-      cleaned[key] = value;
-    }
-  });
-  return cleaned;
+function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefined(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const cleaned: Record<string, any> = {};
+    Object.entries(value as Record<string, any>).forEach(([key, val]) => {
+      if (val !== undefined) {
+        cleaned[key] = stripUndefined(val);
+      }
+    });
+    return cleaned as T;
+  }
+  return value;
 }
 
 // ==========================================
@@ -218,6 +224,16 @@ export async function saveFirestoreDebt(uid: string, debt: DebtAccount) {
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteFirestoreDebt(uid: string, debtId: string) {
+  if (!isCloudAuthReady(uid)) return;
+  const path = `users/${uid}/debts/${debtId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'debts', debtId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

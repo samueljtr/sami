@@ -52,7 +52,24 @@
         "amount": { "type": "number" },
         "statusText": { "type": "string", "maxLength": 50 },
         "phone": { "type": "string", "maxLength": 50 },
-        "createdAt": { "type": "string" }
+        "avatarInitials": { "type": "string", "maxLength": 4 },
+        "avatarColor": { "type": "string", "maxLength": 40 },
+        "movements": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "type": { "type": "string", "enum": ["owe_me", "i_owe"] },
+              "amount": { "type": "number" },
+              "concept": { "type": "string", "maxLength": 200 },
+              "date": { "type": "string", "maxLength": 20 },
+              "createdAt": { "type": "string" }
+            }
+          }
+        },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
       },
       "required": ["userId", "type", "personName", "amount"]
     },

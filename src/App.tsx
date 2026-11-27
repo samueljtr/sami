@@ -31,12 +31,14 @@ import {
   saveFirestoreTransaction,
   deleteFirestoreTransaction,
   saveFirestoreDebt,
+  deleteFirestoreDebt,
   saveFirestoreCategory,
   deleteFirestoreCategory,
   saveFirestoreUserProfile,
   syncAllTransactionsToFirestore,
   syncAllCategoriesToFirestore,
 } from './services/firestoreSync';
+import { recalculateDebtAccount } from './utils/debts';
 
 import { AppHeader } from './components/AppHeader';
 import { BottomNav } from './components/BottomNav';
@@ -51,6 +53,11 @@ import { AuthModal } from './components/AuthModal';
 import { MovementTypeModal } from './components/MovementTypeModal';
 import { TransactionModal } from './components/TransactionModal';
 import { CategoryModal } from './components/CategoryModal';
+import {
+  DebtModal,
+  NewDebtMovementPayload,
+  NewDebtPersonPayload,
+} from './components/DebtModal';
 import { SAMI_LOGO_DATA_URL } from './constants/logo';
 import { ExportModal } from './components/ExportModal';
 import { Sparkles, UserPlus } from 'lucide-react';
@@ -75,6 +82,8 @@ export default function App() {
   const [selectedMovementType, setSelectedMovementType] = useState<TransactionType>('expense');
   const [isTransactionModalOpen, setIsTransactionModalOpen] = useState(false);
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const [isDebtModalOpen, setIsDebtModalOpen] = useState(false);
+  const [targetDebtForMovement, setTargetDebtForMovement] = useState<DebtAccount | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -418,46 +427,219 @@ export default function App() {
     showToast('Movimiento eliminado');
   };
 
-  // Debt action handlers
-  const handleSettleDebt = (debtId: string) => {
-    let updatedDebt: DebtAccount | null = null;
-    setDebts((prev) =>
-      prev.map((d) => {
-        if (d.id === debtId) {
-          updatedDebt = {
-            ...d,
-            type: 'settled',
-            statusText: 'Al día',
-            amount: 0,
-          };
-          return updatedDebt;
-        }
-        return d;
-      })
+  // Debt & per-person movement handlers
+  const handleOpenAddDebtPerson = () => {
+    if (!user) {
+      setAuthRequiredNotice(
+        'Inicia sesión con tu Cuenta de Google para registrar personas y deudas sincronizadas en la nube.'
+      );
+      setIsAuthModalOpen(true);
+      return;
+    }
+    setTargetDebtForMovement(null);
+    setIsDebtModalOpen(true);
+  };
+
+  const handleOpenAddDebtMovement = (debt: DebtAccount) => {
+    if (!user) {
+      setAuthRequiredNotice(
+        'Inicia sesión con tu Cuenta de Google para agregar movimientos a esta persona.'
+      );
+      setIsAuthModalOpen(true);
+      return;
+    }
+    setTargetDebtForMovement(debt);
+    setIsDebtModalOpen(true);
+  };
+
+  const handleAddDebtPerson = (payload: NewDebtPersonPayload) => {
+    const nowIso = new Date().toISOString();
+    const cleanName = payload.personName.trim();
+    const existing = debts.find(
+      (d) => d.personName.trim().toLowerCase() === cleanName.toLowerCase()
     );
-    if (updatedDebt && isFirebaseCloudUser && user?.uid) {
+
+    if (existing) {
+      // If person already exists, append initial movement to them and recalculate their total
+      const nextMovements = [...(existing.movements || [])];
+      if (payload.initialMovement) {
+        nextMovements.unshift({
+          id: `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          type: payload.initialMovement.type,
+          amount: payload.initialMovement.amount,
+          concept: payload.initialMovement.concept,
+          date: payload.initialMovement.date,
+          createdAt: nowIso,
+        });
+      }
+      const updated = recalculateDebtAccount({
+        ...existing,
+        phone: payload.phone || existing.phone,
+        movements: nextMovements,
+      });
+      setDebts((prev) => prev.map((d) => (d.id === existing.id ? updated : d)));
+      if (isFirebaseCloudUser && user?.uid) {
+        saveFirestoreDebt(user.uid, updated).catch((err) =>
+          console.warn('Firestore debt update failed:', err)
+        );
+      }
+      showToast(`Movimiento sumado a ${updated.personName}`);
+      return;
+    }
+
+    const newId = `debt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const initialMovements = payload.initialMovement
+      ? [
+          {
+            id: `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            type: payload.initialMovement.type,
+            amount: payload.initialMovement.amount,
+            concept: payload.initialMovement.concept,
+            date: payload.initialMovement.date,
+            createdAt: nowIso,
+          },
+        ]
+      : [];
+
+    const newDebt = recalculateDebtAccount({
+      id: newId,
+      type: 'settled',
+      personName: cleanName,
+      concept: 'Sin movimientos aún',
+      timeAgo: 'Hoy',
+      amount: 0,
+      statusText: 'Al día',
+      phone: payload.phone,
+      movements: initialMovements,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    setDebts((prev) => [newDebt, ...prev]);
+    if (isFirebaseCloudUser && user?.uid) {
+      saveFirestoreDebt(user.uid, newDebt).catch((err) =>
+        console.warn('Firestore debt create failed:', err)
+      );
+    }
+    showToast(
+      initialMovements.length > 0
+        ? `${newDebt.personName} añadido con su movimiento`
+        : `${newDebt.personName} añadido a Debo / Me deben`
+    );
+  };
+
+  const handleAddDebtMovement = (payload: NewDebtMovementPayload) => {
+    const existing = debts.find((d) => d.id === payload.debtId);
+    if (!existing) return;
+
+    const nowIso = new Date().toISOString();
+    const base = recalculateDebtAccount(existing);
+    const newMovement = {
+      id: `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: payload.type,
+      amount: payload.amount,
+      concept: payload.concept,
+      date: payload.date,
+      createdAt: nowIso,
+    };
+    const updatedDebt = recalculateDebtAccount({
+      ...base,
+      movements: [newMovement, ...(base.movements || [])],
+    });
+
+    setDebts((prev) => prev.map((d) => (d.id === payload.debtId ? updatedDebt : d)));
+    if (isFirebaseCloudUser && user?.uid) {
+      saveFirestoreDebt(user.uid, updatedDebt).catch((err) =>
+        console.warn('Firestore debt movement save failed:', err)
+      );
+    }
+    showToast(`Movimiento sumado a ${updatedDebt.personName}`);
+  };
+
+  const handleDeleteDebtMovement = (debtId: string, movementId: string) => {
+    const existing = debts.find((d) => d.id === debtId);
+    if (!existing) return;
+
+    const base = recalculateDebtAccount(existing);
+    const remaining = (base.movements || []).filter((m) => m.id !== movementId);
+    const updatedDebt = recalculateDebtAccount({
+      ...base,
+      movements: remaining,
+    });
+
+    setDebts((prev) => prev.map((d) => (d.id === debtId ? updatedDebt : d)));
+    if (isFirebaseCloudUser && user?.uid) {
+      saveFirestoreDebt(user.uid, updatedDebt).catch((err) =>
+        console.warn('Firestore debt movement delete failed:', err)
+      );
+    }
+    showToast('Movimiento eliminado y total recalculado');
+  };
+
+  const handleDeleteDebtPerson = (debtId: string) => {
+    const target = debts.find((d) => d.id === debtId);
+    setDebts((prev) => prev.filter((d) => d.id !== debtId));
+    if (isFirebaseCloudUser && user?.uid) {
+      deleteFirestoreDebt(user.uid, debtId).catch((err) =>
+        console.warn('Firestore debt delete failed:', err)
+      );
+    }
+    showToast(`Cuenta de ${target?.personName || 'persona'} eliminada`);
+  };
+
+  const handleSettleDebt = (debtId: string) => {
+    const existing = debts.find((d) => d.id === debtId);
+    if (!existing) return;
+
+    const base = recalculateDebtAccount(existing);
+    if (base.amount <= 0) return;
+
+    const nowIso = new Date().toISOString();
+    const todayStr = nowIso.split('T')[0];
+    const settleMovement = {
+      id: `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: (base.type === 'owe_me' ? 'i_owe' : 'owe_me') as 'owe_me' | 'i_owe',
+      amount: base.amount,
+      concept: 'Liquidación / Pago recibido',
+      date: todayStr,
+      createdAt: nowIso,
+    };
+    const updatedDebt = recalculateDebtAccount({
+      ...base,
+      movements: [settleMovement, ...(base.movements || [])],
+    });
+
+    setDebts((prev) => prev.map((d) => (d.id === debtId ? updatedDebt : d)));
+    if (isFirebaseCloudUser && user?.uid) {
       saveFirestoreDebt(user.uid, updatedDebt).catch(() => {});
     }
     showToast('¡Cuenta saldada en 1 clic! Finanzas sincronizadas.');
   };
 
   const handlePayDebt = (debtId: string) => {
-    let updatedDebt: DebtAccount | null = null;
-    setDebts((prev) =>
-      prev.map((d) => {
-        if (d.id === debtId) {
-          updatedDebt = {
-            ...d,
-            type: 'settled',
-            statusText: 'Al día',
-            amount: 0,
-          };
-          return updatedDebt;
-        }
-        return d;
-      })
-    );
-    if (updatedDebt && isFirebaseCloudUser && user?.uid) {
+    const existing = debts.find((d) => d.id === debtId);
+    if (!existing) return;
+
+    const base = recalculateDebtAccount(existing);
+    if (base.amount <= 0) return;
+
+    const nowIso = new Date().toISOString();
+    const todayStr = nowIso.split('T')[0];
+    const payMovement = {
+      id: `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: (base.type === 'i_owe' ? 'owe_me' : 'i_owe') as 'owe_me' | 'i_owe',
+      amount: base.amount,
+      concept: 'Pago realizado',
+      date: todayStr,
+      createdAt: nowIso,
+    };
+    const updatedDebt = recalculateDebtAccount({
+      ...base,
+      movements: [payMovement, ...(base.movements || [])],
+    });
+
+    setDebts((prev) => prev.map((d) => (d.id === debtId ? updatedDebt : d)));
+    if (isFirebaseCloudUser && user?.uid) {
       saveFirestoreDebt(user.uid, updatedDebt).catch(() => {});
     }
     showToast('¡Pago registrado con éxito! Balance al día.');
@@ -668,6 +850,10 @@ export default function App() {
             <MeDebenView
               debts={debts}
               settings={settings}
+              onOpenAddPerson={handleOpenAddDebtPerson}
+              onOpenAddMovementForPerson={handleOpenAddDebtMovement}
+              onDeleteMovement={handleDeleteDebtMovement}
+              onDeletePerson={handleDeleteDebtPerson}
               onSettleDebt={handleSettleDebt}
               onPayDebt={handlePayDebt}
               onWhatsAppReminder={handleWhatsAppReminder}
@@ -733,6 +919,20 @@ export default function App() {
         onAddCategory={handleAddCategory}
         onDeleteCategory={handleDeleteCategory}
         currencySymbol={settings.currencySymbol}
+      />
+
+      {/* Debt Person & Movements Modal */}
+      <DebtModal
+        isOpen={isDebtModalOpen}
+        onClose={() => {
+          setIsDebtModalOpen(false);
+          setTargetDebtForMovement(null);
+        }}
+        existingDebts={debts}
+        targetDebt={targetDebtForMovement}
+        currencySymbol={settings.currencySymbol}
+        onAddPerson={handleAddDebtPerson}
+        onAddMovement={handleAddDebtMovement}
       />
 
       {/* Export CSV / PDF Modal */}
