@@ -56,7 +56,7 @@ import { ExportModal } from './components/ExportModal';
 import { Sparkles, UserPlus } from 'lucide-react';
 
 export default function App() {
-  const { user, isFirebaseCloudUser, initialCloudData } = useAuth();
+  const { user, isFirebaseCloudUser, initialCloudData, redirectPending, redirectError } = useAuth();
 
   // Core persistent states
   const [transactions, setTransactions] = useState<Transaction[]>(() => loadStoredTransactions());
@@ -104,6 +104,13 @@ export default function App() {
     }
     prevUidRef.current = user?.uid || null;
   }, [user?.uid]);
+
+  // Auto-open AuthModal if returning from a Google redirect with a browser error
+  useEffect(() => {
+    if (redirectError && !user) {
+      setIsAuthModalOpen(true);
+    }
+  }, [redirectError, user]);
 
   // =========================================================================
   // 1. REAL-TIME FIREBASE FIRESTORE SYNC (PERMANENT, CACHE-PROOF CLOUD SYNC)
@@ -588,10 +595,14 @@ export default function App() {
                 </div>
                 <div className="min-w-0">
                   <h4 className="text-xs sm:text-sm font-bold tracking-tight text-white truncate">
-                    Sincronización Permanente en la Nube
+                    {redirectPending
+                      ? 'Completando acceso con Google...'
+                      : 'Sincronización Permanente en la Nube'}
                   </h4>
                   <p className="text-[11px] text-blue-100 leading-snug">
-                    Entra con Google para guardar tus finanzas en Firebase y no perder nada aunque borres el caché.
+                    {redirectPending
+                      ? 'Cargando tu cuenta y tus registros guardados en Firebase.'
+                      : 'Entra con Google para guardar tus finanzas en Firebase y no perder nada aunque borres el caché.'}
                   </p>
                 </div>
               </div>
