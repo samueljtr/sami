@@ -19,10 +19,24 @@ import {
   saveStoredDebts,
   formatCurrency,
 } from './utils/storage';
-import { MONTH_NAMES_ES } from './utils/constants';
+import { DEFAULT_CATEGORIES, DEFAULT_SETTINGS, MONTH_NAMES_ES } from './utils/constants';
 
 import { useAuth } from './context/AuthContext';
 import { cloudFetchUserData, cloudSyncUserData } from './services/cloudApi';
+import {
+  subscribeFirestoreTransactions,
+  subscribeFirestoreDebts,
+  subscribeFirestoreCategories,
+  subscribeFirestoreUserProfile,
+  saveFirestoreTransaction,
+  deleteFirestoreTransaction,
+  saveFirestoreDebt,
+  saveFirestoreCategory,
+  deleteFirestoreCategory,
+  saveFirestoreUserProfile,
+  syncAllTransactionsToFirestore,
+  syncAllCategoriesToFirestore,
+} from './services/firestoreSync';
 
 import { AppHeader } from './components/AppHeader';
 import { BottomNav } from './components/BottomNav';
@@ -42,7 +56,7 @@ import { ExportModal } from './components/ExportModal';
 import { Sparkles, UserPlus } from 'lucide-react';
 
 export default function App() {
-  const { user, initialCloudData } = useAuth();
+  const { user, isFirebaseCloudUser, initialCloudData } = useAuth();
 
   // Core persistent states
   const [transactions, setTransactions] = useState<Transaction[]>(() => loadStoredTransactions());
@@ -76,105 +90,154 @@ export default function App() {
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  // Immediate hydration when initialCloudData is provided from AuthContext
+  // Keep a ref of latest uid so logout cleanly clears stale session data from view
+  const prevUidRef = useRef<string | null>(user?.uid || null);
   useEffect(() => {
-    if (initialCloudData) {
-      if (Array.isArray(initialCloudData.transactions)) {
-        setTransactions(initialCloudData.transactions);
-        saveStoredTransactions(initialCloudData.transactions);
-      }
-      if (Array.isArray(initialCloudData.debts)) {
-        setDebts(initialCloudData.debts);
-        saveStoredDebts(initialCloudData.debts);
-      }
-      if (Array.isArray(initialCloudData.categories) && initialCloudData.categories.length > 0) {
-        setCategories(initialCloudData.categories);
-        saveStoredCategories(initialCloudData.categories);
-      }
-      if (initialCloudData.settings) {
-        setSettings(initialCloudData.settings);
-        saveStoredSettings(initialCloudData.settings);
-      }
+    if (prevUidRef.current && !user?.uid) {
+      // User explicitly logged out -> reset view to empty defaults so next user starts clean
+      setTransactions([]);
+      setDebts([]);
+      setCategories(DEFAULT_CATEGORIES);
+      setSettings(DEFAULT_SETTINGS);
+      saveStoredTransactions([]);
+      saveStoredDebts([]);
     }
-  }, [initialCloudData]);
+    prevUidRef.current = user?.uid || null;
+  }, [user?.uid]);
 
-  // Initial cloud load on mount or user login
+  // =========================================================================
+  // 1. REAL-TIME FIREBASE FIRESTORE SYNC (PERMANENT, CACHE-PROOF CLOUD SYNC)
+  // =========================================================================
   useEffect(() => {
-    if (user?.uid) {
-      cloudFetchUserData(user.uid, user.email).then((cloud) => {
-        if (cloud) {
-          if (Array.isArray(cloud.transactions)) {
-            setTransactions(cloud.transactions);
-            saveStoredTransactions(cloud.transactions);
-          }
-          if (Array.isArray(cloud.debts)) {
-            setDebts(cloud.debts);
-            saveStoredDebts(cloud.debts);
-          }
-          if (Array.isArray(cloud.categories) && cloud.categories.length > 0) {
-            setCategories(cloud.categories);
-            saveStoredCategories(cloud.categories);
-          }
-          if (cloud.settings) {
-            setSettings(cloud.settings);
-            saveStoredSettings(cloud.settings);
-          }
-        } else {
-          // Push initial data to cloud so mobile or new device has it immediately
-          cloudSyncUserData(user.uid, user.email, {
-            transactions,
-            debts,
-            categories,
-            settings,
-          }).catch(() => {});
+    if (!isFirebaseCloudUser || !user?.uid) return;
+
+    const uid = user.uid;
+
+    const unsubProfile = subscribeFirestoreUserProfile(uid, (remoteSettings) => {
+      setSettings((prev) => {
+        const merged: UserSettings = {
+          ...prev,
+          ...(remoteSettings.personName ? { personName: remoteSettings.personName } : {}),
+          ...(remoteSettings.currency ? { currency: remoteSettings.currency } : {}),
+          ...(remoteSettings.currencySymbol
+            ? { currencySymbol: remoteSettings.currencySymbol }
+            : {}),
+          ...(remoteSettings.monthlyBudgetTotal !== undefined
+            ? { monthlyBudgetTotal: remoteSettings.monthlyBudgetTotal }
+            : {}),
+          ...(remoteSettings.monthlySavingsTarget !== undefined
+            ? { monthlySavingsTarget: remoteSettings.monthlySavingsTarget }
+            : {}),
+        };
+        saveStoredSettings(merged);
+        return merged;
+      });
+    });
+
+    const unsubTransactions = subscribeFirestoreTransactions(uid, (cloudTxs) => {
+      setTransactions(cloudTxs);
+      saveStoredTransactions(cloudTxs);
+    });
+
+    const unsubDebts = subscribeFirestoreDebts(uid, (cloudDebts) => {
+      setDebts(cloudDebts);
+      saveStoredDebts(cloudDebts);
+    });
+
+    const unsubCategories = subscribeFirestoreCategories(uid, (cloudCats) => {
+      if (cloudCats.length > 0) {
+        setCategories(cloudCats);
+        saveStoredCategories(cloudCats);
+      }
+    });
+
+    // Ensure profile document exists with user displayName/email on first login
+    if (user.displayName) {
+      setSettings((prev) => {
+        if (!prev.personName || prev.personName === 'Josué') {
+          const next = { ...prev, personName: user.displayName || prev.personName };
+          saveFirestoreUserProfile(uid, next, user.email).catch(() => {});
+          return next;
         }
-      }).catch(() => {});
+        return prev;
+      });
     }
-  }, [user?.uid, user?.email]);
 
-  // Real-time synchronization across devices (PC and Mobile)
-  // When user returns to mobile app, switches browser tabs, or every 10 seconds:
+    return () => {
+      unsubProfile();
+      unsubTransactions();
+      unsubDebts();
+      unsubCategories();
+    };
+  }, [isFirebaseCloudUser, user?.uid, user?.email, user?.displayName]);
+
+  // =========================================================================
+  // 2. FALLBACK BACKEND CLOUD SYNC (for non-Firebase Email/Password sessions)
+  // =========================================================================
   useEffect(() => {
-    if (!user?.uid) return;
+    if (isFirebaseCloudUser || !initialCloudData) return;
+
+    if (Array.isArray(initialCloudData.transactions)) {
+      setTransactions(initialCloudData.transactions);
+      saveStoredTransactions(initialCloudData.transactions);
+    }
+    if (Array.isArray(initialCloudData.debts)) {
+      setDebts(initialCloudData.debts);
+      saveStoredDebts(initialCloudData.debts);
+    }
+    if (Array.isArray(initialCloudData.categories) && initialCloudData.categories.length > 0) {
+      setCategories(initialCloudData.categories);
+      saveStoredCategories(initialCloudData.categories);
+    }
+    if (initialCloudData.settings) {
+      setSettings(initialCloudData.settings);
+      saveStoredSettings(initialCloudData.settings);
+    }
+  }, [isFirebaseCloudUser, initialCloudData]);
+
+  useEffect(() => {
+    if (isFirebaseCloudUser || !user?.uid) return;
 
     const pullLatestCloud = () => {
       if (document.visibilityState === 'visible' && user?.uid) {
-        cloudFetchUserData(user.uid, user.email).then((cloud) => {
-          if (cloud) {
-            if (Array.isArray(cloud.transactions)) {
-              setTransactions(cloud.transactions);
-              saveStoredTransactions(cloud.transactions);
+        cloudFetchUserData(user.uid, user.email)
+          .then((cloud) => {
+            if (cloud) {
+              if (Array.isArray(cloud.transactions)) {
+                setTransactions(cloud.transactions);
+                saveStoredTransactions(cloud.transactions);
+              }
+              if (Array.isArray(cloud.debts)) {
+                setDebts(cloud.debts);
+                saveStoredDebts(cloud.debts);
+              }
+              if (Array.isArray(cloud.categories) && cloud.categories.length > 0) {
+                setCategories(cloud.categories);
+                saveStoredCategories(cloud.categories);
+              }
+              if (cloud.settings) {
+                setSettings(cloud.settings);
+                saveStoredSettings(cloud.settings);
+              }
             }
-            if (Array.isArray(cloud.debts)) {
-              setDebts(cloud.debts);
-              saveStoredDebts(cloud.debts);
-            }
-            if (Array.isArray(cloud.categories) && cloud.categories.length > 0) {
-              setCategories(cloud.categories);
-              saveStoredCategories(cloud.categories);
-            }
-            if (cloud.settings) {
-              setSettings(cloud.settings);
-              saveStoredSettings(cloud.settings);
-            }
-          }
-        }).catch(() => {});
+          })
+          .catch(() => {});
       }
     };
 
+    pullLatestCloud();
     window.addEventListener('focus', pullLatestCloud);
     document.addEventListener('visibilitychange', pullLatestCloud);
-
-    const interval = setInterval(pullLatestCloud, 10000);
+    const interval = setInterval(pullLatestCloud, 12000);
 
     return () => {
       window.removeEventListener('focus', pullLatestCloud);
       document.removeEventListener('visibilitychange', pullLatestCloud);
       clearInterval(interval);
     };
-  }, [user?.uid, user?.email]);
+  }, [isFirebaseCloudUser, user?.uid, user?.email]);
 
-  // Persist mutations locally and push to cloud server
+  // Persist local cache and push fallback server sync on non-Firebase sessions
   const isFirstMount = useRef(true);
   const syncTimer = useRef<any>(null);
 
@@ -189,7 +252,8 @@ export default function App() {
       return;
     }
 
-    if (user?.uid) {
+    // For non-Firebase sessions, keep backend sync active
+    if (!isFirebaseCloudUser && user?.uid) {
       if (syncTimer.current) clearTimeout(syncTimer.current);
       syncTimer.current = setTimeout(() => {
         cloudSyncUserData(user.uid, user.email, {
@@ -200,12 +264,28 @@ export default function App() {
         }).catch((err) => console.warn('Cloud sync error:', err));
       }, 500);
     }
-  }, [transactions, categories, settings, debts, user?.uid, user?.email]);
+  }, [transactions, categories, settings, debts, isFirebaseCloudUser, user?.uid, user?.email]);
 
   // Current selected month's transactions
   const currentMonthTransactions = useMemo(() => {
     return transactions.filter((t) => t.date.startsWith(selectedMonthKey));
   }, [transactions, selectedMonthKey]);
+
+  // Dynamically compute spent per category for current month
+  const categoriesWithSpent = useMemo(() => {
+    const spentMap = new Map<string, number>();
+    currentMonthTransactions
+      .filter((t) => t.type === 'expense')
+      .forEach((t) => {
+        const key = t.category.toLowerCase();
+        spentMap.set(key, (spentMap.get(key) || 0) + t.amount);
+      });
+
+    return categories.map((cat) => ({
+      ...cat,
+      spent: spentMap.get(cat.name.toLowerCase()) || 0,
+    }));
+  }, [categories, currentMonthTransactions]);
 
   // Current selected month data
   const currentMonthData = useMemo<MonthData>(() => {
@@ -271,16 +351,38 @@ export default function App() {
     return list.sort((a, b) => b.amount - a.amount);
   }, [currentMonthTransactions, categories]);
 
+  // Settings update handler (persists directly to Firestore when authenticated)
+  const handleUpdateSettings = (newSettings: UserSettings) => {
+    setSettings(newSettings);
+    if (isFirebaseCloudUser && user?.uid) {
+      saveFirestoreUserProfile(user.uid, newSettings, user.email).catch((err) =>
+        console.warn('Firestore profile write failed:', err)
+      );
+    }
+  };
+
   // Transaction mutations
   const handleSaveTransaction = (
     data: Omit<Transaction, 'id' | 'createdAt'>,
     existingId?: string
   ) => {
     if (existingId) {
+      let updatedTx: Transaction | null = null;
       setTransactions((prev) =>
-        prev.map((t) => (t.id === existingId ? { ...t, ...data } : t))
+        prev.map((t) => {
+          if (t.id === existingId) {
+            updatedTx = { ...t, ...data };
+            return updatedTx;
+          }
+          return t;
+        })
       );
-      showToast('Movimiento actualizado y sincronizado');
+      if (updatedTx && isFirebaseCloudUser && user?.uid) {
+        saveFirestoreTransaction(user.uid, updatedTx).catch((err) =>
+          console.warn('Firestore tx update failed:', err)
+        );
+      }
+      showToast('Movimiento actualizado y guardado en la nube');
     } else {
       const newTx: Transaction = {
         ...data,
@@ -288,6 +390,11 @@ export default function App() {
         createdAt: new Date().toISOString(),
       };
       setTransactions((prev) => [newTx, ...prev]);
+      if (isFirebaseCloudUser && user?.uid) {
+        saveFirestoreTransaction(user.uid, newTx).catch((err) =>
+          console.warn('Firestore tx create failed:', err)
+        );
+      }
       showToast('Movimiento registrado y guardado en la nube');
     }
     setIsTransactionModalOpen(false);
@@ -296,41 +403,56 @@ export default function App() {
 
   const handleDeleteTransaction = (id: string) => {
     setTransactions((prev) => prev.filter((t) => t.id !== id));
+    if (isFirebaseCloudUser && user?.uid) {
+      deleteFirestoreTransaction(user.uid, id).catch((err) =>
+        console.warn('Firestore tx delete failed:', err)
+      );
+    }
     showToast('Movimiento eliminado');
   };
 
   // Debt action handlers
   const handleSettleDebt = (debtId: string) => {
+    let updatedDebt: DebtAccount | null = null;
     setDebts((prev) =>
       prev.map((d) => {
         if (d.id === debtId) {
-          return {
+          updatedDebt = {
             ...d,
             type: 'settled',
             statusText: 'Al día',
             amount: 0,
           };
+          return updatedDebt;
         }
         return d;
       })
     );
+    if (updatedDebt && isFirebaseCloudUser && user?.uid) {
+      saveFirestoreDebt(user.uid, updatedDebt).catch(() => {});
+    }
     showToast('¡Cuenta saldada en 1 clic! Finanzas sincronizadas.');
   };
 
   const handlePayDebt = (debtId: string) => {
+    let updatedDebt: DebtAccount | null = null;
     setDebts((prev) =>
       prev.map((d) => {
         if (d.id === debtId) {
-          return {
+          updatedDebt = {
             ...d,
             type: 'settled',
             statusText: 'Al día',
             amount: 0,
           };
+          return updatedDebt;
         }
         return d;
       })
     );
+    if (updatedDebt && isFirebaseCloudUser && user?.uid) {
+      saveFirestoreDebt(user.uid, updatedDebt).catch(() => {});
+    }
     showToast('¡Pago registrado con éxito! Balance al día.');
   };
 
@@ -354,10 +476,11 @@ export default function App() {
   };
 
   const handleApplySavingsChallenge = (amount: number) => {
-    setSettings((prev) => ({
-      ...prev,
-      monthlySavingsTarget: (prev.monthlySavingsTarget || 500) + amount,
-    }));
+    const updated: UserSettings = {
+      ...settings,
+      monthlySavingsTarget: (settings.monthlySavingsTarget || 500) + amount,
+    };
+    handleUpdateSettings(updated);
     showToast(`¡Reto aplicado! Meta de ahorro aumentada en +$${amount}.`);
   };
 
@@ -367,27 +490,40 @@ export default function App() {
       ...categoryData,
       id: `cat_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
     };
-    setCategories((prev) => [...prev, newCat]);
-    showToast(`Categoría "${newCat.name}" agregada`);
+    const nextList = [...categories, newCat];
+    setCategories(nextList);
+    if (isFirebaseCloudUser && user?.uid) {
+      // Sync all categories on first custom category so default + custom stay unified in Firestore
+      syncAllCategoriesToFirestore(user.uid, nextList).catch(() => {
+        saveFirestoreCategory(user.uid, newCat).catch(() => {});
+      });
+    }
+    showToast(`Categoría "${newCat.name}" agregada y guardada`);
   };
 
   const handleDeleteCategory = (catId: string) => {
     const cat = categories.find((c) => c.id === catId);
     setCategories((prev) => prev.filter((c) => c.id !== catId));
+    if (isFirebaseCloudUser && user?.uid) {
+      deleteFirestoreCategory(user.uid, catId).catch(() => {});
+    }
     showToast(`Categoría "${cat?.name || ''}" eliminada`);
   };
 
   const handleImportBackup = (importedTransactions: Transaction[]) => {
     setTransactions(importedTransactions);
     saveStoredTransactions(importedTransactions);
+    if (isFirebaseCloudUser && user?.uid) {
+      syncAllTransactionsToFirestore(user.uid, importedTransactions).catch(() => {});
+    }
     showToast(`Copia de seguridad restaurada (${importedTransactions.length} movimientos)`);
   };
 
-  // Guarded actions requiring user registration/authentication
+  // Guarded actions requiring Google authentication
   const handleOpenNewExpense = () => {
     if (!user) {
       setAuthRequiredNotice(
-        '¡Registro obligatorio! Para poder realizar tu primer registro y sincronizarlo entre tu PC y celular, por favor crea tu cuenta o inicia sesión.'
+        '¡Inicia sesión con tu Cuenta de Google para guardar tus datos permanentemente en la nube!'
       );
       setIsAuthModalOpen(true);
       return;
@@ -405,7 +541,7 @@ export default function App() {
   const handleSelectTransaction = (t: Transaction) => {
     if (!user) {
       setAuthRequiredNotice(
-        '¡Registro obligatorio! Para modificar este movimiento y sincronizarlo con la nube, por favor crea tu cuenta o inicia sesión.'
+        'Inicia sesión con Google para modificar este movimiento y sincronizarlo en la nube.'
       );
       setIsAuthModalOpen(true);
       return;
@@ -418,7 +554,7 @@ export default function App() {
   const handleOpenNewLimit = () => {
     if (!user) {
       setAuthRequiredNotice(
-        '¡Registro obligatorio! Para configurar nuevos límites de presupuesto y sincronizarlos con todos tus dispositivos, por favor crea tu cuenta o inicia sesión.'
+        'Inicia sesión con Google para crear categorías y presupuestos respaldados en la nube.'
       );
       setIsAuthModalOpen(true);
       return;
@@ -452,10 +588,10 @@ export default function App() {
                 </div>
                 <div className="min-w-0">
                   <h4 className="text-xs sm:text-sm font-bold tracking-tight text-white truncate">
-                    Sincronización en la Nube
+                    Sincronización Permanente en la Nube
                   </h4>
                   <p className="text-[11px] text-blue-100 leading-snug">
-                    Crea tu cuenta gratuita para sincronizar tus finanzas en tiempo real entre tu PC y celular.
+                    Entra con Google para guardar tus finanzas en Firebase y no perder nada aunque borres el caché.
                   </p>
                 </div>
               </div>
@@ -463,14 +599,14 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setAuthRequiredNotice(
-                    '¡Registro obligatorio! Para poder realizar tu primer registro de gasto y sincronizar entre tu PC y celular, crea tu cuenta o inicia sesión.'
+                    'Entra con tu Cuenta de Google para respaldar tus registros permanentemente en la nube.'
                   );
                   setIsAuthModalOpen(true);
                 }}
                 className="shrink-0 px-3.5 py-2 bg-white text-indigo-700 hover:bg-neutral-100 text-xs font-bold rounded-xl shadow-xs transition-all active:scale-95 cursor-pointer flex items-center gap-1.5"
               >
                 <UserPlus className="w-3.5 h-3.5" />
-                <span>Registrarme</span>
+                <span>Google</span>
               </button>
             </div>
           )}
@@ -490,7 +626,7 @@ export default function App() {
           {activeTab === 'movimientos' && (
             <MovimientosView
               transactions={transactions}
-              categories={categories}
+              categories={categoriesWithSpent}
               settings={settings}
               onOpenNewExpense={handleOpenNewExpense}
               onSelectTransaction={handleSelectTransaction}
@@ -508,12 +644,12 @@ export default function App() {
 
           {activeTab === 'presupuestos' && (
             <PresupuestosView
-              categories={categories}
+              categories={categoriesWithSpent}
               currentMonthData={currentMonthData}
               settings={settings}
               onOpenNewLimit={handleOpenNewLimit}
               onApplySavingsChallenge={handleApplySavingsChallenge}
-              onUpdateSettings={setSettings}
+              onUpdateSettings={handleUpdateSettings}
             />
           )}
 
@@ -537,12 +673,12 @@ export default function App() {
         isOpen={isProfileModalOpen}
         onClose={() => setIsProfileModalOpen(false)}
         settings={settings}
-        onUpdateSettings={setSettings}
+        onUpdateSettings={handleUpdateSettings}
         onOpenExport={() => setIsExportModalOpen(true)}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
       />
 
-      {/* Authentication Modal (Login / Register / Google) */}
+      {/* Authentication Modal (Google Sign-In / Registration) */}
       <AuthModal
         isOpen={isAuthModalOpen}
         onClose={() => {
@@ -550,7 +686,6 @@ export default function App() {
           setAuthRequiredNotice(null);
         }}
         requiredMessage={authRequiredNotice || undefined}
-        initialMode="register"
       />
 
       {/* Emerging Movement Type Selector Modal: Ingreso o Gasto */}

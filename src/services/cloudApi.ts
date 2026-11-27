@@ -231,7 +231,18 @@ export async function cloudLogin(
   }
 }
 
-export async function cloudResetPassword(email: string): Promise<boolean> {
+export async function cloudResetPassword(
+  email: string,
+  newPassword: string
+): Promise<boolean> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!newPassword || newPassword.length < 6) {
+    const err: any = new Error('La nueva contraseña debe tener al menos 6 caracteres.');
+    err.code = 'auth/weak-password';
+    throw err;
+  }
+
+  let updatedOnServer = false;
   try {
     const res = await fetch('/api/auth/reset', {
       method: 'POST',
@@ -239,19 +250,28 @@ export async function cloudResetPassword(email: string): Promise<boolean> {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({ email }),
+      body: JSON.stringify({ email: cleanEmail, newPassword }),
     });
 
     const parsed = await safeParseResponse(res);
     if (parsed.isJson && res.ok) {
-      return true;
+      updatedOnServer = true;
     }
-
-    // Try local reset fallback
-    return resetLocalUserPassword(email);
-  } catch {
-    return resetLocalUserPassword(email);
+  } catch (err) {
+    console.warn('Cloud reset request failed, trying local store:', err);
   }
+
+  const updatedLocally = await resetLocalUserPassword(cleanEmail, newPassword);
+
+  if (updatedOnServer || updatedLocally) {
+    return true;
+  }
+
+  const notFoundErr: any = new Error(
+    'No encontramos una cuenta registrada con este correo. Si borraste el caché del navegador, regístrate de nuevo o entra con Google para guardar tus datos permanentemente en la nube.'
+  );
+  notFoundErr.code = 'auth/user-not-found';
+  throw notFoundErr;
 }
 
 export async function cloudFetchUserData(

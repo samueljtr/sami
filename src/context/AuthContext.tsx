@@ -8,34 +8,30 @@ import {
 import { auth, googleProvider } from '../services/firebase';
 import {
   CloudUserSession,
-  getCachedCloudSession,
   saveCachedCloudSession,
-  cloudLogin,
-  cloudRegister,
-  cloudResetPassword,
   CloudUserData,
 } from '../services/cloudApi';
 
 interface AuthContextType {
   user: (User | CloudUserSession) | null;
+  isFirebaseCloudUser: boolean;
   loading: boolean;
   initialCloudData: CloudUserData | null;
-  loginWithEmail: (email: string, pass: string) => Promise<CloudUserData | null>;
-  registerWithEmail: (email: string, pass: string, name: string) => Promise<CloudUserData | null>;
   loginWithGoogle: () => Promise<void>;
-  resetPassword: (email: string) => Promise<void>;
   logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<(User | CloudUserSession) | null>(() => getCachedCloudSession());
+  const [user, setUser] = useState<(User | CloudUserSession) | null>(null);
+  const [isFirebaseCloudUser, setIsFirebaseCloudUser] = useState<boolean>(
+    () => Boolean(auth.currentUser)
+  );
   const [initialCloudData, setInitialCloudData] = useState<CloudUserData | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    // Listen for Firebase session if user signs in with Google
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       if (currentUser) {
         const session: CloudUserSession = {
@@ -46,47 +42,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           emailVerified: currentUser.emailVerified,
         };
         setUser(session);
+        setIsFirebaseCloudUser(true);
         saveCachedCloudSession(session);
       } else {
-        const cached = getCachedCloudSession();
-        if (cached) {
-          setUser(cached);
-        }
+        setUser(null);
+        setIsFirebaseCloudUser(false);
+        saveCachedCloudSession(null);
       }
       setLoading(false);
     });
 
     return () => unsubscribe();
   }, []);
-
-  const loginWithEmail = async (email: string, pass: string): Promise<CloudUserData | null> => {
-    const cleanEmail = email.trim();
-    // Primary: Cloud server authentication shared across PC and Mobile
-    const result = await cloudLogin(cleanEmail, pass);
-    setUser(result.user);
-    saveCachedCloudSession(result.user);
-    if (result.data) {
-      setInitialCloudData(result.data);
-    }
-    return result.data || null;
-  };
-
-  const registerWithEmail = async (
-    email: string,
-    pass: string,
-    name: string
-  ): Promise<CloudUserData | null> => {
-    const cleanEmail = email.trim();
-    const cleanName = name.trim();
-    // Primary: Cloud server registration shared across PC and Mobile
-    const result = await cloudRegister(cleanEmail, pass, cleanName);
-    setUser(result.user);
-    saveCachedCloudSession(result.user);
-    if (result.data) {
-      setInitialCloudData(result.data);
-    }
-    return result.data || null;
-  };
 
   const loginWithGoogle = async () => {
     try {
@@ -100,17 +67,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           emailVerified: cred.user.emailVerified,
         };
         setUser(session);
+        setIsFirebaseCloudUser(true);
         saveCachedCloudSession(session);
       }
     } catch (err: any) {
       console.warn('Google sign-in error:', err);
       throw err;
     }
-  };
-
-  const resetPassword = async (email: string) => {
-    const cleanEmail = email.trim();
-    await cloudResetPassword(cleanEmail);
   };
 
   const logout = async () => {
@@ -120,6 +83,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.warn('Sign out warning:', e);
     }
     saveCachedCloudSession(null);
+    setIsFirebaseCloudUser(false);
     setUser(null);
     setInitialCloudData(null);
   };
@@ -128,12 +92,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     <AuthContext.Provider
       value={{
         user,
+        isFirebaseCloudUser,
         loading,
         initialCloudData,
-        loginWithEmail,
-        registerWithEmail,
         loginWithGoogle,
-        resetPassword,
         logout,
       }}
     >

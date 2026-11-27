@@ -13,7 +13,6 @@ import {
   ShieldCheck,
   Cloud,
 } from 'lucide-react';
-import { getCloudUserCount } from '../services/cloudApi';
 import { SAMI_LOGO_DATA_URL } from '../constants/logo';
 
 interface UserProfileModalProps {
@@ -33,21 +32,20 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   onOpenExport,
   onOpenAuthModal,
 }) => {
-  const { user, logout } = useAuth();
+  const { user, isFirebaseCloudUser, loginWithGoogle, logout } = useAuth();
+  const [googleLinking, setGoogleLinking] = useState(false);
 
   const [personName, setPersonName] = useState(
     user?.displayName || settings.personName || 'Josué'
   );
   const [currency, setCurrency] = useState(settings.currency || 'USD');
   const [savedFeedback, setSavedFeedback] = useState(false);
-  const [cloudUsersCount, setCloudUsersCount] = useState<number>(1);
 
   // Sync state whenever modal opens or settings change
   React.useEffect(() => {
     if (isOpen) {
       setPersonName(user?.displayName || settings.personName || 'Josué');
       setCurrency(settings.currency || 'USD');
-      getCloudUserCount().then((c) => setCloudUsersCount(c)).catch(() => {});
     }
   }, [isOpen, settings, user]);
 
@@ -112,37 +110,68 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
         {/* Authentication Card Banner */}
         {user ? (
-          <div className="bg-indigo-50/70 border border-indigo-100 rounded-2xl p-3.5 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-full bg-indigo-600 text-white flex items-center justify-center shrink-0">
-                <Cloud className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-xs font-bold text-indigo-950 truncate">
-                    {user.displayName || 'Usuario'}
-                  </span>
-                  <span className="inline-flex items-center gap-0.5 bg-emerald-100 text-emerald-800 text-[9px] font-bold px-1.5 py-0.2 rounded-full">
-                    <ShieldCheck className="w-2.5 h-2.5" /> Cuenta activa
-                  </span>
-                  <span className="inline-flex items-center gap-0.5 bg-indigo-100 text-indigo-800 text-[9px] font-bold px-1.5 py-0.2 rounded-full" title="Total de usuarios registrados en el sistema">
-                    {cloudUsersCount} {cloudUsersCount === 1 ? 'usuario en la nube' : 'usuarios en la nube'}
-                  </span>
+          <div className="space-y-2.5">
+            <div className="bg-indigo-50/70 border border-indigo-100 rounded-2xl p-3.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-full bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                  <Cloud className="w-4 h-4" />
                 </div>
-                <p className="text-[11px] text-indigo-600 truncate mt-0.5">
-                  {user.email}
-                </p>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-xs font-bold text-indigo-950 truncate">
+                      {user.displayName || 'Usuario'}
+                    </span>
+                    {isFirebaseCloudUser ? (
+                      <span className="inline-flex items-center gap-0.5 bg-emerald-100 text-emerald-800 text-[9px] font-bold px-1.5 py-0.5 rounded-full">
+                        <ShieldCheck className="w-2.5 h-2.5" /> Nube permanente
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-0.5 bg-amber-100 text-amber-800 text-[9px] font-bold px-1.5 py-0.5 rounded-full">
+                        Sesión local/temporal
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-indigo-600 truncate mt-0.5">
+                    {user.email}
+                  </p>
+                </div>
               </div>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="text-xs font-semibold text-rose-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-rose-200/80 px-2.5 py-1.5 rounded-xl transition-all shadow-2xs shrink-0 flex items-center gap-1 cursor-pointer active:scale-95"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Cerrar sesión
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="text-xs font-semibold text-rose-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-rose-200/80 px-2.5 py-1.5 rounded-xl transition-all shadow-2xs shrink-0 flex items-center gap-1 cursor-pointer active:scale-95"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              Cerrar sesión
-            </button>
+            {!isFirebaseCloudUser && (
+              <div className="bg-amber-50/90 border border-amber-200/90 rounded-2xl p-3 space-y-2">
+                <p className="text-[11px] text-amber-900 leading-snug">
+                  Para que tus registros <strong>no se borren al limpiar el caché</strong> de tu teléfono y se sincronicen siempre, entra con tu cuenta de Google.
+                </p>
+                <button
+                  type="button"
+                  disabled={googleLinking}
+                  onClick={async () => {
+                    setGoogleLinking(true);
+                    try {
+                      await loginWithGoogle();
+                    } catch {
+                      // popup cancelled
+                    } finally {
+                      setGoogleLinking(false);
+                    }
+                  }}
+                  className="w-full py-2 px-3 bg-white hover:bg-neutral-50 border border-amber-300 text-neutral-900 text-xs font-bold rounded-xl shadow-2xs transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98 disabled:opacity-50"
+                >
+                  <Cloud className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>{googleLinking ? 'Conectando...' : 'Conectar con Google (Respaldo permanente)'}</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="bg-gradient-to-r from-indigo-600 to-blue-600 text-white rounded-2xl p-4 shadow-xs space-y-2.5">
@@ -153,7 +182,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               </h4>
             </div>
             <p className="text-[11px] text-blue-100 leading-relaxed">
-              Inicia sesión o regístrate con correo o Google para no perder tus finanzas y verlas en tu celular y computadora.
+              Inicia sesión o regístrate con tu Cuenta de Google para no perder tus finanzas y verlas en tu celular y computadora.
             </p>
             <button
               type="button"
@@ -164,7 +193,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               className="w-full py-2 px-3 bg-white text-indigo-700 text-xs font-bold rounded-xl shadow-xs hover:bg-neutral-50 transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
             >
               <LogIn className="w-3.5 h-3.5" />
-              Iniciar Sesión / Registrarse
+              Continuar con Google
             </button>
           </div>
         )}
